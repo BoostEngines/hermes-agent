@@ -2107,6 +2107,52 @@ class SessionDB:
 
         self._execute_write(_do)
 
+    def sync_gateway_routing(self, changed: Dict[str, str], removed: List[str],
+                             *, scope: str, migration: Optional[str] = None) -> None:
+        """Commit one scoped delta and its legacy-import watermark together."""
+        if not changed and not removed and migration is None:
+            return
+
+        def _do(conn):
+            stamp = time.time()
+            conn.executemany(
+                "DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                [(scope, key) for key in removed],
+            )
+            conn.executemany(
+                """INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at)
+                   VALUES (?,?,?,?) ON CONFLICT(scope,session_key) DO UPDATE SET
+                   entry_json=excluded.entry_json, updated_at=excluded.updated_at
+                   WHERE gateway_routing.entry_json <> excluded.entry_json""",
+                [(scope, key, value, stamp) for key, value in changed.items()],
+            )
+            if migration is not None:
+                conn.execute("INSERT OR REPLACE INTO state_meta(key,value) VALUES (?,?)",
+                             ("routing-import:" + scope, migration))
+
+        self._execute_write(_do)
+
+    def protected_webhook_routes(self):
+        """Include undelivered responses even if their transcript already expired."""
+        with self._lock:
+            keys = set()
+            if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_obligations'").fetchone():
+                keys.update(row[0] for row in self._conn.execute(
+                    "SELECT session_key FROM delivery_obligations WHERE state NOT IN ('delivered','abandoned')"))
+            for row in self._conn.execute(
+                "SELECT origin_session,origin_ui_session_id,parent_session_id FROM async_delegations "
+                "WHERE completed_at IS NULL OR delivery_state='pending'"
+            ):
+                keys.update(key for key in row if key)
+            return keys
+
+    def webhook_route_expired(self, session_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT ended_at, end_reason FROM sessions WHERE id=?", (session_id,)
+            ).fetchone()
+            return row is None or row[0] is not None or row[1] is not None
+
     def replace_gateway_routing_entries(
         self, entries: Dict[str, str], *, scope: str = ""
     ) -> None:

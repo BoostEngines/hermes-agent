@@ -1042,6 +1042,8 @@ class SessionStore:
         # SQLite / fsync. Each writer snapshots the latest state only after
         # acquiring this lock, preventing stale delayed writes.
         self._save_lock = threading.Lock()
+        self._routing_baseline = {}
+        self._routing_import = None
         self._routing_generation = 0
         self._persisted_routing_generation = 0
         self._inflight_lock = threading.Lock()
@@ -1116,6 +1118,8 @@ class SessionStore:
         # partially-initialized stores without __init__ (same pattern as
         # _prune_stale_sessions_locked).
         db_had_entries = False
+        db_loaded = False
+        watermark = None
         _db = getattr(self, "_db", None)
         if _db:
             loader = getattr(_db, "load_gateway_routing_entries", None)
@@ -1131,6 +1135,11 @@ class SessionStore:
                                 "Skipping invalid routing entry %r: %s", key, e
                             )
                     db_had_entries = bool(self._entries)
+                    self._routing_baseline = {k: v.to_dict() for k, v in self._entries.items()}
+                    if hasattr(type(_db), "sync_gateway_routing"):
+                        watermark = _db.get_meta("routing-import:" + self._routing_scope())
+                        self._routing_import = "legacy" if not self._write_sessions_json and watermark is None else None
+                    db_loaded = True
                 except Exception as e:
                     logger.warning(
                         "gateway.session: state.db routing load failed: %s", e
@@ -1140,7 +1149,7 @@ class SessionStore:
         # written by an older gateway after a downgrade). Only fills keys the
         # DB didn't provide — DB entries win.
         sessions_file = self.sessions_dir / "sessions.json"
-        if sessions_file.exists():
+        if sessions_file.exists() and not watermark and (db_loaded or getattr(self, "_write_sessions_json", True)):
             try:
                 with open(sessions_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -1179,6 +1188,23 @@ class SessionStore:
             except Exception as e:
                 print(f"[gateway] Warning: Failed to load sessions: {e}")
 
+        pending = self.sessions_dir / "routing.pending.json"
+        if pending.exists():
+            recovery = json.loads(pending.read_text(encoding="utf-8"))
+            if recovery["token"] != watermark:
+                # Validate all changes before mutating the index. A late recovery
+                # must not overwrite a newer session or remove an unrelated key.
+                changes = {key: SessionEntry.from_dict(value) for key, value in recovery["changed"].items()}
+                expected = recovery["expected"]
+                for key, previous in expected.items():
+                    if previous != self._routing_baseline.get(key):
+                        continue
+                    if key in changes:
+                        self._entries[key] = changes[key]
+                    elif previous is not None:
+                        self._entries.pop(key, None)
+                self._routing_import = recovery["token"]
+        self._routing_complete = db_loaded
         self._loaded = True
 
         # Prune any sessions.json entries that point to sessions already ended
@@ -1208,7 +1234,12 @@ class SessionStore:
         stale_keys: list = []
         recovered_keys = 0
         try:
+            protected = db.protected_webhook_routes() if hasattr(type(db), "protected_webhook_routes") else set()
             for key, entry in self._entries.items():
+                if entry.suspended or entry.resume_pending or key in protected or entry.session_id in protected:
+                    continue
+                if entry.platform == Platform.WEBHOOK and self._has_active_processes_safe(key, context="startup"):
+                    continue
                 row = db.get_session(entry.session_id)
                 # row is None        -> not in DB (legacy / pre-SQLite) — keep
                 # end_reason is None  -> session alive — keep
@@ -1300,28 +1331,48 @@ class SessionStore:
                 return
             db_saved = False
             _db = getattr(self, "_db", None)
-            if _db:
-                replacer = getattr(_db, "replace_gateway_routing_entries", None)
-                if callable(replacer):
-                    try:
-                        replacer(
-                            {k: json.dumps(v) for k, v in data.items()},
-                            scope=self._routing_scope(),
+            if _db and getattr(self, "_routing_complete", True):
+                try:
+                    if hasattr(type(_db), "sync_gateway_routing"):
+                        prior = self._routing_baseline
+                        changed = {k: json.dumps(v) for k, v in data.items() if prior.get(k) != v}
+                        _db.sync_gateway_routing(
+                            changed, list(prior.keys() - data.keys()),
+                            scope=self._routing_scope(), migration=self._routing_import,
                         )
+                        self._routing_baseline = data
+                        self._routing_import = None
                         db_saved = True
-                    except Exception as exc:
-                        logger.warning(
-                            "gateway.session: state.db routing save failed: %s", exc
-                        )
-            if getattr(self, "_write_sessions_json", True) or not db_saved:
+                    else:
+                        replacer = getattr(_db, "replace_gateway_routing_entries", None)
+                        if callable(replacer):
+                            replacer({k: json.dumps(v) for k, v in data.items()}, scope=self._routing_scope())
+                            db_saved = True
+                except Exception as exc:
+                    logger.warning("gateway.session: state.db routing save failed: %s", exc)
+            pending = self.sessions_dir / "routing.pending.json"
+            if getattr(self, "_write_sessions_json", True):
                 self._save_sessions_json(data)
+            if db_saved:
+                pending.unlink(missing_ok=True)
+            elif not getattr(self, "_write_sessions_json", True):
+                self._routing_import = uuid.uuid4().hex
+                prior = self._routing_baseline
+                diff = {k: v for k, v in data.items() if prior.get(k) != v}
+                expected = {k: prior.get(k) for k in diff.keys() | (prior.keys() - data.keys())}
+                if pending.exists() and not getattr(self, "_routing_complete", False):
+                    older = json.loads(pending.read_text(encoding="utf-8"))
+                    expected = {**expected, **older["expected"]}
+                    diff = {**older["changed"], **diff}
+                self._save_sessions_json({"token": self._routing_import, "expected": expected, "changed": diff},
+                                         filename=pending.name)
             self._persisted_routing_generation = generation
 
-    def _save_sessions_json(self, data: Dict[str, Any]) -> None:
+    def _save_sessions_json(self, data: Dict[str, Any], *, filename="sessions.json") -> None:
         """Write the legacy sessions.json mirror of the routing index."""
         import tempfile
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
-        sessions_file = self.sessions_dir / "sessions.json"
+        sessions_file = self.sessions_dir / filename
 
         # Self-documenting sentinel so anyone who inspects this file directly
         # understands what it is and where CLI/TUI sessions actually live. Keys
@@ -2277,8 +2328,19 @@ class SessionStore:
 
         with self._lock:
             self._ensure_loaded_locked()
+            protected = None
+            webhook_cutoff = _now() - timedelta(days=min(max_age_days, 30))
             for key, entry in list(self._entries.items()):
-                if entry.suspended:
+                if entry.suspended or entry.resume_pending or entry.platform == Platform.FEISHU:
+                    continue
+                if entry.platform == Platform.WEBHOOK:
+                    if entry.updated_at >= webhook_cutoff or not self._db:
+                        continue
+                    if protected is None:
+                        protected = self._db.protected_webhook_routes()
+                    if key in protected or entry.session_id in protected or not self._db.webhook_route_expired(entry.session_id):
+                        continue
+                elif entry.updated_at >= cutoff:
                     continue
                 # Never prune sessions with an active background process
                 # attached — the user may still be waiting on output.
@@ -2287,8 +2349,7 @@ class SessionStore:
                 # never match, so active sessions got pruned anyway.
                 if self._has_active_processes_safe(entry.session_key, context="prune"):
                     continue
-                if entry.updated_at < cutoff:
-                    removed_keys.append(key)
+                removed_keys.append(key)
             for key in removed_keys:
                 self._entries.pop(key, None)
             if removed_keys:
